@@ -20,9 +20,19 @@ import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+import { startStartupHeartbeat } from './startup-heartbeat.ts'
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
+  const stopHeartbeat = startStartupHeartbeat(() => {
+    if (process.connected) process.send?.({ type: 'startup-heartbeat', runId }, (_error) => {
+      // A failed heartbeat is observed by Main's watchdog; it is not itself a Host startup failure.
+    })
+  })
+  try { await startHost(runId) } finally { stopHeartbeat() }
+}
+
+async function startHost(runId: PluginOperationRunId): Promise<void> {
   const authentication = receiveDesktopSecret(process)
   if (process.connected) process.send?.({ type: 'starting', runId }, (error) => {
     if (error !== null) authentication.dispose()
