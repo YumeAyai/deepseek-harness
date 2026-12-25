@@ -3,7 +3,7 @@ import * as childProcess from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, QUIT_INSPECTION_DEADLINE_MS, type DesktopHostChannel } from '../src/host-process.ts'
+import { DesktopHostFatalError, DesktopHostProcess, DesktopHostUncleanExitError, HOST_STARTUP_DEADLINE_MS, HOST_STARTUP_IDLE_DEADLINE_MS, QUIT_INSPECTION_DEADLINE_MS, type DesktopHostChannel, type DesktopHostChild } from '../src/host-process.ts'
 import { OperationJournal } from '../src/operation-journal.ts'
 import { readOperationHistory } from '../src/operation-history.ts'
 import { renderCrashReport } from '../src/crash-report.ts'
@@ -113,6 +113,146 @@ afterEach(async () => {
 })
 
 describe('desktop host process', () => {
+  it('fails startup when the authenticated Host blocks its event loop before readiness', async () => {
+    const runtime = projectWithHost(`
+process.once('message', message => {
+  if (message.type !== 'desktop-auth') throw new Error('expected authentication')
+  process.send({ type: 'fixture-blocking' }, () => {
+    // A synchronous file open that never returns likewise prevents the Host from sending ready or fatal.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+  })
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const blocking = Promise.withResolvers<undefined>()
+    let pid: number | undefined
+    const channel: DesktopHostChannel = { attach(child) {
+      pid = child.pid
+      return (message) => {
+        if (typeof message !== 'object' || message === null || !('type' in message) || message.type !== 'fixture-blocking') return false
+        blocking.resolve(undefined)
+        return true
+      }
+    } }
+    const failure = vi.fn()
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, { channels: [channel], onFailure: failure })
+    hosts.push(host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const startup = host.start().catch((error: unknown) => error)
+      await blocking.promise
+      await vi.advanceTimersByTimeAsync(HOST_STARTUP_IDLE_DEADLINE_MS - 1)
+      expect(failure).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(failure).toHaveBeenCalledTimes(1)
+      expect(await startup).toMatchObject({ message: `dsh desktop host startup stalled: no heartbeat for ${HOST_STARTUP_IDLE_DEADLINE_MS} ms`,
+        hostRunId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+    } finally {
+      vi.useRealTimers()
+      await host.stop()
+    }
+    expect(pid).toBeDefined()
+    if (pid !== undefined) expect(() => process.kill(pid, 0)).toThrow()
+    expect(failure).toHaveBeenCalledTimes(1)
+  }, 35_000)
+
+  it('renews the idle deadline with matching heartbeats but bounds responsive startup', async () => {
+    const runtime = projectWithHost(`
+process.on('message', message => {
+  if (message.type === 'desktop-auth') process.send({ type: 'fixture-authenticated' })
+  if (message.type === 'fixture-pulse') {
+    process.send({ type: 'startup-heartbeat', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+    process.send({ type: 'fixture-pulse-ack' })
+  }
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const authenticated = Promise.withResolvers<DesktopHostChild>()
+    let pulse = Promise.withResolvers<undefined>()
+    const channel: DesktopHostChannel = { attach(child) {
+      return (message) => {
+        if (typeof message !== 'object' || message === null || !('type' in message)) return false
+        if (message.type === 'fixture-authenticated') { authenticated.resolve(child); return true }
+        if (message.type === 'fixture-pulse-ack') { pulse.resolve(undefined); return true }
+        return false
+      }
+    } }
+    const failure = vi.fn()
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, { channels: [channel], onFailure: failure })
+    hosts.push(host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const startup = host.start().catch((error: unknown) => error)
+      const child = await authenticated.promise
+      const step = HOST_STARTUP_IDLE_DEADLINE_MS - 1
+      let elapsed = 0
+      while (elapsed + step < HOST_STARTUP_DEADLINE_MS) {
+        await vi.advanceTimersByTimeAsync(step)
+        expect(failure).not.toHaveBeenCalled()
+        pulse = Promise.withResolvers<undefined>()
+        child.send({ type: 'fixture-pulse' })
+        await pulse.promise
+        elapsed += step
+      }
+      await vi.advanceTimersByTimeAsync(HOST_STARTUP_DEADLINE_MS - elapsed)
+      expect(failure).toHaveBeenCalledTimes(1)
+      expect(await startup).toMatchObject({ message: `dsh desktop host startup timed out after ${HOST_STARTUP_DEADLINE_MS} ms` })
+    } finally {
+      vi.useRealTimers()
+      await host.stop()
+    }
+    expect(failure).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the startup deadline after authenticated readiness', async () => {
+    const runtime = projectWithHost()
+    const failure = vi.fn()
+    const host = hostProcess(runtime, runtime, failure)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const ready = await host.start()
+      await vi.advanceTimersByTimeAsync(HOST_STARTUP_DEADLINE_MS)
+      expect(await host.start()).toEqual(ready)
+      expect(failure).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      await host.stop(true)
+    }
+  })
+
+  it('cancels pending startup when intentionally stopping without reporting a timeout', async () => {
+    const runtime = projectWithHost(`
+process.on('message', message => {
+  if (message.type === 'desktop-auth') process.send({ type: 'fixture-authenticated' })
+  if (message.type === 'shutdown') process.send({ type: 'shutdown-complete' }, () => process.disconnect())
+})
+process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' })
+`)
+    const authenticated = Promise.withResolvers<undefined>()
+    const channel: DesktopHostChannel = { attach() {
+      return (message) => {
+        if (typeof message !== 'object' || message === null || !('type' in message) || message.type !== 'fixture-authenticated') return false
+        authenticated.resolve(undefined)
+        return true
+      }
+    } }
+    const failure = vi.fn()
+    const host = new DesktopHostProcess(process.execPath, runtime, runtime, { channels: [channel], onFailure: failure })
+    hosts.push(host)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const startup = host.start().catch((error: unknown) => error)
+      await authenticated.promise
+      await host.stop(true)
+      expect(await startup).toMatchObject({ message: 'dsh desktop host stopped before readiness' })
+      await vi.advanceTimersByTimeAsync(HOST_STARTUP_DEADLINE_MS)
+      expect(failure).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('retains the announced run identity when startup fails before readiness', async () => {
     const runtime = projectWithHost(`
 process.once('message', message => {

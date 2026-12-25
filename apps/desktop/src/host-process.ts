@@ -53,6 +53,9 @@ interface PlatformSessionEvent {
 type DesktopHostEvent = ReadyEvent | FatalEvent | PlatformSessionEvent | {
   readonly type: 'starting'
   readonly runId: PluginOperationRunId
+} | {
+  readonly type: 'startup-heartbeat'
+  readonly runId: PluginOperationRunId
 } | { readonly type: 'shutdown-complete' } | {
   readonly type: 'file-drag-resource'
   readonly requestId: number
@@ -82,6 +85,10 @@ export interface DesktopQuitInspection {
 
 /** Quit inspection deadline; a slower Host counts as unknown work and the shell asks before quitting. */
 export const QUIT_INSPECTION_DEADLINE_MS = 2_000
+/** No Host liveness signal for this long during startup enters recovery. */
+export const HOST_STARTUP_IDLE_DEADLINE_MS = 20_000
+/** A responsive but permanently pending Host must also eventually enter recovery. */
+export const HOST_STARTUP_DEADLINE_MS = 60_000
 
 const MAX_HOST_DIAGNOSTIC_CHARS = 64 * 1024
 const runIdSchema = z.uuid()
@@ -103,6 +110,7 @@ function isDesktopHostEvent(message: unknown): message is DesktopHostEvent {
   const candidate = message as Record<string, unknown>
   switch (candidate.type) {
     case 'starting':
+    case 'startup-heartbeat':
       return runIdSchema.safeParse(candidate.runId).success
     case 'shutdown-complete':
       return true
@@ -227,6 +235,8 @@ export class DesktopHostProcess {
     this.readyReject = reject
   })
   private exitPromise: Promise<void> | undefined
+  private startupTimer: ReturnType<typeof setTimeout> | undefined
+  private startupIdleTimer: ReturnType<typeof setTimeout> | undefined
   private stderr = ''
   private failureReported = false
   private stopping = false
@@ -302,15 +312,20 @@ export class DesktopHostProcess {
       if (message.type === 'starting') {
         if (this.runId === undefined && !this.failureReported && !this.stopping) {
           this.runId = message.runId
+          this.resetStartupIdleDeadline()
           void this.#authentication.deliver(child).catch((error: unknown) => {
             this.fail(error instanceof Error ? error : new Error(String(error)))
             child.kill('SIGTERM')
           })
         }
       }
+      else if (message.type === 'startup-heartbeat') {
+        if (message.runId === this.runId) this.resetStartupIdleDeadline()
+      }
       else if (message.type === 'ready') {
         void this.#authentication.readyCookie().then((authenticationCookie) => {
           if (this.failureReported || this.stopping) return
+          this.clearStartupDeadline()
           this.readyResolve({ url: message.url, injections: message.injections, authenticationCookie })
         }, (error: unknown) => {
           this.fail(error instanceof Error ? error : new Error(String(error)))
@@ -346,6 +361,10 @@ export class DesktopHostProcess {
         resolve()
       })
     })
+    this.startupTimer = setTimeout(() => {
+      this.fail(new Error(`dsh desktop host startup timed out after ${HOST_STARTUP_DEADLINE_MS} ms`))
+    }, HOST_STARTUP_DEADLINE_MS)
+    this.resetStartupIdleDeadline()
     return this.readyPromise
   }
 
@@ -427,6 +446,7 @@ export class DesktopHostProcess {
     const child = this.child
     if (child === undefined) return
     this.stopping = true
+    if (this.clearStartupDeadline()) this.readyReject(new Error('dsh desktop host stopped before readiness'))
     this.options.onPlatformSession?.(null)
     if (child.connected) child.send({ type: 'shutdown' }, (error) => { if (error !== null) this.fail(error) })
     const exited = this.exitPromise ?? Promise.resolve()
@@ -446,6 +466,7 @@ export class DesktopHostProcess {
   }
 
   private fail(error: Error): void {
+    this.clearStartupDeadline()
     if (this.runId !== undefined) Object.assign(error, { hostRunId: this.runId })
     this.options.onPlatformSession?.(null)
     this.readyReject(error)
@@ -457,5 +478,23 @@ export class DesktopHostProcess {
         console.error('desktop host failure listener failed', listenerError)
       }
     }
+  }
+
+  private clearStartupDeadline(): boolean {
+    if (this.startupTimer === undefined) return false
+    clearTimeout(this.startupTimer)
+    this.startupTimer = undefined
+    clearTimeout(this.startupIdleTimer)
+    this.startupIdleTimer = undefined
+    return true
+  }
+
+  private resetStartupIdleDeadline(): void {
+    // Only the pending startup owns a watchdog; late heartbeats must not recreate it after ready, failure, or stop.
+    if (this.startupTimer === undefined) return
+    clearTimeout(this.startupIdleTimer)
+    this.startupIdleTimer = setTimeout(() => {
+      this.fail(new Error(`dsh desktop host startup stalled: no heartbeat for ${HOST_STARTUP_IDLE_DEADLINE_MS} ms`))
+    }, HOST_STARTUP_IDLE_DEADLINE_MS)
   }
 }
