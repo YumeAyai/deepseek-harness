@@ -258,6 +258,11 @@ export class DesktopHostProcess {
     if (this.child !== undefined) return this.readyPromise
     const entry = join(this.runtimeDir, 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'index.js')
     const { inspectPort, primaryRuntime, packageManager, frameReceiverPath, environment = process.env, channels = [] } = this.options
+    const guardParentLifetime = process.platform === 'darwin' || process.platform === 'linux'
+    const hostEnvironment = desktopNodeEnvironment(this.node, undefined, environment)
+    // An older cached Host ignores the private opt-in; no new command line flag to reject.
+    if (guardParentLifetime) hostEnvironment.DSH_DESKTOP_PARENT_LIFETIME_PIPE = '1'
+    else delete hostEnvironment.DSH_DESKTOP_PARENT_LIFETIME_PIPE
     const child = spawn(this.node, [
       '--expose-internals',
       ...(inspectPort === undefined ? [] : [`--inspect=127.0.0.1:${String(inspectPort)}`]),
@@ -270,8 +275,9 @@ export class DesktopHostProcess {
       ...(frameReceiverPath === undefined ? [] : ['--frame-receiver-path', frameReceiverPath]),
     ], {
       cwd: this.projectDir,
-      env: desktopNodeEnvironment(this.node, undefined, environment),
-      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: hostEnvironment,
+      // The otherwise unused fd 4 is an OS-owned lifetime signal, independent of Host IPC.
+      stdio: guardParentLifetime ? ['ignore', 'pipe', 'pipe', 'ipc', 'pipe'] : ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.child = child
     child.stderr?.setEncoding('utf8')
