@@ -20,8 +20,13 @@ import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+import { startParentLifetimeGuard } from './parent-lifetime.ts'
 
 async function main(): Promise<void> {
+  // Arm the out-of-thread owner-loss guard before any synchronous profile I/O or plugin startup.
+  const hasParentLifetimePipe = process.env.DSH_DESKTOP_PARENT_LIFETIME_PIPE === '1'
+  delete process.env.DSH_DESKTOP_PARENT_LIFETIME_PIPE
+  if (hasParentLifetimePipe && (process.platform === 'darwin' || process.platform === 'linux')) await startParentLifetimeGuard()
   const runId = randomUUID() as PluginOperationRunId
   const authentication = receiveDesktopSecret(process)
   if (process.connected) process.send?.({ type: 'starting', runId }, (error) => {

@@ -67,6 +67,8 @@ Host 的 `transportDropped` 只表示最近一次成功发送时的计数下界�
 
 Host 在加载 profile 前报告运行 ID；Host 错误中的 `hostRunId` 与该次运行的操作记录使用同一标识。在此通知之前发生的失败，其运行标识仍为未知。近期操作只是上下文，不是因果证据。
 
+在 macOS 和 Linux 上，Host 的独立 Worker 监听专用的父进程生命周期管道。如果 Desktop Main 消失，现有 IPC 断开处理程序有 10 秒完成协作式关闭；若 Host 仍存活，即使 Host 主线程阻塞，Worker 也只终止自身所属的进程。随后内核释放持有的 Session 写入租约。该保护不会扫描或终止无关进程、删除 Session 锁文件，也不会恢复尚未持久提交的操作。Windows 保留现有关闭行为。
+
 收集只读取 `userData/plugin-operations` 下归其管理的两个文件，最多读取 64 KiB 和 100 条记录；完整追加内容不超过 64 KiB。
 
 只有前驱段的句柄给出与已读段完全相同的 bigint 文件身份时才判为已收集：该前驱段会被跳过，因此它的记录不会被重复收集，但在被读取之后追加到它的记录不会被收集。Windows 上打开文件段遇到 `EACCES`、`EBUSY`、`EPERM` 时最多重试四次，退避 10→40 ms，之后该段才计入不可用；取消会结束这些重试；`filesRead` 统计实际读到字节的所属文件段。

@@ -67,6 +67,8 @@ After saving the basic report, the shell attempts to append recent plugin-manage
 
 The Host announces its run ID before profile loading; reported Host errors carry that ID as `hostRunId`, matching operation records from the same lifetime. Failure before this announcement leaves the run identity unknown. Recent operations are context, not proof of cause.
 
+On macOS and Linux, a private parent-lifetime pipe is monitored by a separate Host Worker. If Desktop Main disappears, the existing IPC-disconnect handler has 10 seconds to finish cooperative shutdown; if the Host remains alive, the Worker terminates only its own process even when the Host main thread is blocked. The kernel then releases held Session write leases. The guard does not scan for or terminate unrelated processes, remove Session lock files, or recover operations that had not been durably committed. Windows retains its existing shutdown behavior.
+
 Collection reads only two owned files under `userData/plugin-operations`, at most 64 KiB and 100 records; the complete appended section is limited to 64 KiB.
 
 Only a predecessor whose handle reports the exact bigint file identity of the segment already read is deduplicated as already collected: the predecessor is skipped, so its records are not collected twice, and records appended to it after it was read are not collected. On Windows, opening a segment retries `EACCES`, `EBUSY` and `EPERM` up to four times with a 10→40 ms backoff before the segment counts as unavailable, cancellation ends those retries, and `filesRead` counts owned segments that yielded bytes.

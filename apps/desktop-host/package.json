@@ -15,6 +15,7 @@
   "files": [
     "lib/index.js",
     "lib/cli.js",
+    "lib/parent-lifetime-worker.js",
     "cordis.patch.yml"
   ],
   "dependencies": {
