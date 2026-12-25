@@ -151,8 +151,9 @@ process.send({ type: 'starting', runId: 'c254ab28-97c9-4382-95e6-2db9c66f98c8' }
       vi.useRealTimers()
       await host.stop()
     }
-    expect(pid).toBeDefined()
-    if (pid !== undefined) expect(() => process.kill(pid, 0)).toThrow()
+    const stoppedPid = pid
+    if (stoppedPid === undefined) throw new Error('Host PID was not captured')
+    expect(() => process.kill(stoppedPid, 0)).toThrow()
     expect(failure).toHaveBeenCalledTimes(1)
   }, 35_000)
 
